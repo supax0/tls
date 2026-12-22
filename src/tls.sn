@@ -1,0 +1,16 @@
+// The root file of the tls package: the Arabic spellings of its modules.
+
+module client { ar: عميل };
+module config { ar: إعداد };
+module errors { ar: أخطاء };
+module key_exchange { ar: تبادل_المفاتيح };
+module pkcs12 { ar: بي_كي_سي_إس12 };
+module record { ar: سجل };
+module server { ar: خادم };
+module signature { ar: توقيع };
+module stream { ar: مجرى };
+module trust { ar: ثقة };
+module trust_store { ar: مخزن_الثقة };
+module verify { ar: تحقق };
+module wire { ar: سلك };
+module x509 { ar: إكس509 };

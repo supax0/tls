@@ -1,0 +1,17 @@
+// اختبار: تفاضلي
+// خروج: 42
+// تفاضلي: نعم
+// نظير: tests/ar/tls_system_roots.sn
+// The system trust roots (the Windows CERT_CONTEXT list, which meets host
+// memory) run the same natively and interpreted; the outcome is printed.
+import tls.trust;
+import std.io.println;
+
+def main(): int {
+    match tls_system_roots() with
+    | result.err(_) -> { println("roots: unavailable"); }
+    | result.ok(roots) -> {
+        if (length(roots) > 0) { println("roots: some"); } else { println("roots: none"); };
+    };
+    return 42;
+}
