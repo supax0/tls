@@ -1,0 +1,59 @@
+// The TLS 1.3 key schedule. The values are those of Go go1.23.4,
+// src/crypto/tls/key_schedule_test.go, which takes them from
+// draft-ietf-tls-tls13-vectors-07, published as RFC 8448.
+import std.debug.assert;
+import std.process.panic;
+import crypto.digest;
+import data_encoding.hex;
+import tls.record;
+
+def bytes_of(digits: string): vector u8 {
+    match hex_decode(&digits) with
+    | result.ok(bytes) -> { return bytes; }
+    | result.err(_) -> { panic("bad digits"); };
+}
+
+def sha256_kind(): hash_algorithm {
+    return خوارزمية_تجزئة.تجزئة_شا256();
+}
+
+@@test
+def a_secret_derived_from_messages(): unit {
+    let hello: vector u8 = bytes_of("010001fc03031bc3ceb6bbe39cff938355b5a50adb6db21b7a6af649d7b4bc419d7876487d95000006130113031302010001cd0000000b0009000006736572766572ff01000100000a00140012001d00170018001901000101010201030104003300260024001d0020e4ffb68ac05f8d96c99da26698346c6be16482badddafe051a66b4f18d668f0b002a0000002b0003020304000d0020001e040305030603020308040805080604010501060102010402050206020202002d00020101001c0002400100150057000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002900dd00b800b22c035d829359ee5ff7af4ec900000000262a6494dc486d2c8a34cb33fa90bf1b0070ad3c498883c9367c09a2be785abc55cd226097a3a982117283f82a03a143efd3ff5dd36d64e861be7fd61d2827db279cce145077d454a3664d4e6da4d29ee03725a6a4dafcd0fc67d2aea70529513e3da2677fa5906c5b3f7d8f92f228bda40dda721470f9fbf297b5aea617646fac5c03272e970727c621a79141ef5f7de6505e5bfbc388e93343694093934ae4d357fad6aacb0021203add4fb2d8fdf822a0ca3cf7678ef5e88dae990141c5924d57bb6fa31b9e5f9d");
+    let digest: vector u8 = hash_digest(sha256_kind(), &hello);
+    let secret: vector u8 = bytes_of("9b2188e9b2fc6d64d71dc329900e20bb41915000f678aa839cbb797cb7d8332c");
+    assert(اشتق_سرا_تي_إل_إس(sha256_kind(), &secret, "c e traffic", &digest) == bytes_of("3fbbe6a60deb66c30a32795aba0eff7eaa10105586e7be5c09678d63b6caab62"));
+}
+
+@@test
+def the_early_handshake_and_master_secrets(): unit {
+    let zeros: mutable vector u8 = [];
+    for _ in 0..32 { append(zeros, 0); };
+    let early: vector u8 = hkdf_extract(sha256_kind(), &zeros, &zeros);
+    assert(early == bytes_of("33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a"));
+    let salt: vector u8 = سر_مشتق_تالي_تي_إل_إس(sha256_kind(), &early);
+    assert(salt == bytes_of("6f2615a108c702c5678f54fc9dbab69716c076189c48250cebeac3576c3611ba"));
+    let shared: vector u8 = bytes_of("8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d");
+    let handshake: vector u8 = hkdf_extract(sha256_kind(), &salt, &shared);
+    assert(handshake == bytes_of("1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac"));
+    let next: vector u8 = سر_مشتق_تالي_تي_إل_إس(sha256_kind(), &handshake);
+    assert(next == bytes_of("43de77e0c77713859a944db9db2590b53190a65b3ee2e4f12dd7a0bb7ce254b4"));
+    assert(hkdf_extract(sha256_kind(), &next, &zeros) == bytes_of("18df06843d13a08bf2a449844c5f8a478001bc4d4c627984d5a41da8d0402919"));
+}
+
+@@test
+def the_key_and_the_nonce_of_a_traffic_secret(): unit {
+    let secret: vector u8 = bytes_of("b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38");
+    let nothing: vector u8 = [];
+    assert(وسع_تسمية_تي_إل_إس(sha256_kind(), &secret, "key", &nothing, 16) == bytes_of("3fce516009c21727d0f2e4e86ee403bc"));
+    assert(وسع_تسمية_تي_إل_إس(sha256_kind(), &secret, "iv", &nothing, 12) == bytes_of("5d313eb2671276ee13000b30"));
+}
+
+@@test
+def the_content_a_certificate_verify_signs(): unit {
+    // The example of RFC 8446 section 4.4.3: 64 spaces, the context, a zero
+    // byte and the hash, here 32 bytes of 01.
+    let digest: vector u8 = bytes_of("0101010101010101010101010101010101010101010101010101010101010101");
+    assert(محتوى_تحقق_الشهادة_تي_إل_إس(true, &digest) == bytes_of("20202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020544c5320312e332c20736572766572204365727469666963617465566572696679000101010101010101010101010101010101010101010101010101010101010101"));
+    assert(محتوى_تحقق_الشهادة_تي_إل_إس(false, &digest) == bytes_of("20202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020544c5320312e332c20636c69656e74204365727469666963617465566572696679000101010101010101010101010101010101010101010101010101010101010101"));
+}

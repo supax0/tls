@@ -1,0 +1,344 @@
+// Handshakes and data between a client and a server in one process. The
+// certificates and identities were made by OpenSSL 3.0.13; the alert is
+// that RFC 8446 section 6.2 and RFC 7301 section 3.2 name.
+import std.debug.assert;
+import std.debug.location;
+import std.env.environment;
+from std.fs.path import join;
+import std.fs.read_file;
+import std.net.tcp;
+import std.net.socket_address;
+import std.net.socket_names;
+import std.process.panic;
+import std.text.from_bytes;
+from std.thread.thread import spawn_value, join_value, value_join_handle;
+import tls.config;
+import tls.errors;
+import tls.stream;
+
+// The bytes of a file in tests/fixtures.
+def fixture(name: string): vector u8 {
+    let base: mutable string = ".";
+    match get_environment_variable(&"SUPAX_MANIFEST_DIR") with | result.ok(option.some(folder)) -> { base := folder; } | _ -> { };
+    match read_bytes(&join(&join(&base, &"tests/fixtures"), &name)) with
+    | result.ok(bytes) -> { return bytes; }
+    | result.err(_) -> { panic("a fixture is missing"); };
+}
+
+def zeros(count: int): vector u8 {
+    let out: mutable vector u8 = [];
+    for _ in 0..count { append(out, 0); };
+    return out;
+}
+
+// Sends back what it reads until the client closes: 0, or the error.
+def serve(listener: tcp_listener, config: tls_server_config): int {
+    match tcp_accept(&listener) with
+    | result.err(_) -> { return -1; }
+    | result.ok(plain) -> {
+        match tls_server_accept(plain, &config) with
+        | result.err(error) -> { return error; }
+        | result.ok(secure) -> {
+            let buffer: mutable vector u8 = zeros(20000);
+            while (true) {
+                match tls_read(&secure, &mutable buffer, 0, 20000) with
+                | result.err(error) -> { return error; }
+                | result.ok(count) -> {
+                    if (count == 0) {
+                        match tls_close(secure) with | result.ok(_) -> { return 0; } | result.err(error) -> { return error; };
+                    };
+                    match tls_write(&secure, &buffer, 0, count) with
+                    | result.err(error) -> { return error; }
+                    | result.ok(written) -> { if (written != count) { return -1; }; };
+                };
+            }
+            return -1;
+        };
+    };
+}
+
+// The two ends of a finished exchange: the error of each, or 0, and the protocol.
+struct outcome {
+    client: int,
+    server: int,
+    protocol: string
+}
+
+// Reads until the buffer holds all that was sent.
+def echoed(secure: &tls_stream, data: &vector u8): int {
+    let size: int = length(*data);
+    match tls_write(secure, data, 0, size) with
+    | result.err(error) -> { return error; }
+    | result.ok(count) -> { assert(count == size); };
+    let back: mutable vector u8 = zeros(size);
+    let held: mutable int = 0;
+    while (held < size) {
+        match tls_read(secure, &mutable back, held, size - held) with
+        | result.err(error) -> { return error; }
+        | result.ok(count) -> { assert(count > 0); held := held + count; };
+    }
+    assert(back == *data);
+    return 0;
+}
+
+def talk(server_config: tls_server_config, client_config: &tls_client_config, data: &vector u8): outcome {
+    let done: mutable outcome = { client: 0, server: 0, protocol: "" };
+    match parse_socket_addr(&"127.0.0.1:0") with
+    | result.err(_) -> { panic("no address"); }
+    | result.ok(any_port) -> {
+        match tcp_bind(&any_port, 1) with
+        | result.err(_) -> { panic("no listener"); }
+        | result.ok(listener) -> {
+            match tcp_listener_local_addr(&listener) with
+            | result.err(_) -> { panic("no address"); }
+            | result.ok(address) -> {
+                match spawn_value(fn(): int -> serve(listener, server_config)) with
+                | result.err(_) -> { panic("no thread"); }
+                | result.ok(started) -> {
+                    let running: mutable value_join_handle<int> = started;
+                    match tcp_connect(&address) with
+                    | result.err(_) -> { panic("no connection"); }
+                    | result.ok(plain) -> {
+                        match tls_client_connect(plain, client_config) with
+                        | result.err(error) -> { done.client := error; }
+                        | result.ok(secure) -> {
+                            match tls_negotiated_protocol(&secure) with | option.some(name) -> { done.protocol := name; } | option.none -> { };
+                            done.client := echoed(&secure, data);
+                            match tls_close(secure) with | result.ok(_) -> { } | result.err(_) -> { };
+                        };
+                    };
+                    match join_value(&mutable running) with
+                    | option.some(status) -> { done.server := status; }
+                    | option.none -> { panic("the server stopped"); };
+                };
+            };
+        };
+    };
+    return done;
+}
+
+def server_with(name: string): tls_server_config {
+    return tls_server_config_new(tls_server_identity_pkcs12(fixture(name), &"sultanc-test"));
+}
+
+def client_of(host: string): tls_client_config {
+    let config: mutable tls_client_config = tls_client_config_default(&host);
+    tls_client_config_add_trust_root(&mutable config, tls_certificate_der(fixture("root.der")));
+    return config;
+}
+
+def ping(): vector u8 {
+    return [112, 105, 110, 103];
+}
+
+@@track_caller
+def ends(done: &outcome, client: int, server: int, _place: source_location): unit {
+    assert((*done).client == client);
+    assert((*done).server == server);
+}
+
+// The client stops at the certificate while the server may still be writing,
+// so the server sees the alert or the closed connection.
+@@track_caller
+def client_refuses(done: &outcome, reason: int, _place: source_location): unit {
+    assert((*done).client == reason);
+    assert((*done).server < 0);
+}
+
+@@test
+def bytes_travel_both_ways_with_every_kind_of_identity(): unit {
+    // ECDSA P-256, RSA-PSS, Ed25519, a chain through a P-384 authority, and an
+    // older PKCS#12 file (RC2 and 3DES).
+    let names: vector string = ["server_ec.p12", "server_rsa.p12", "server_ed25519.p12", "server_chain.p12", "server_legacy.p12"];
+    let config: tls_client_config = client_of("localhost");
+    for name in &names {
+        let file: string = copy_text(name);
+        ends(&talk(server_with(file), &config, &ping()), 0, 0);
+    };
+}
+
+@@test
+def data_longer_than_a_record(): unit {
+    // A record holds 16384 bytes at most (RFC 8446 section 5.1).
+    let data: mutable vector u8 = [];
+    for i in 0..50000 { append(data, ((i * 31 + i / 256) % 256) as u8); };
+    ends(&talk(server_with("server_ec.p12"), &client_of("localhost"), &data), 0, 0);
+}
+
+@@test
+def an_address_is_a_name_too(): unit {
+    ends(&talk(server_with("server_ec.p12"), &client_of("127.0.0.1"), &ping()), 0, 0);
+    ends(&talk(server_with("server_ec.p12"), &client_of("www.example.com"), &ping()), 0, 0);
+}
+
+@@test
+def a_server_of_another_name_is_refused(): unit {
+    client_refuses(&talk(server_with("server_ec.p12"), &client_of("example.org"), &ping()), tls_error_certificate_name());
+}
+
+@@test
+def an_unknown_authority_is_refused(): unit {
+    let config: mutable tls_client_config = tls_client_config_default(&"localhost");
+    tls_client_config_add_trust_root(&mutable config, tls_certificate_der(fixture("other_root.der")));
+    client_refuses(&talk(server_with("server_ec.p12"), &config, &ping()), tls_error_untrusted_certificate());
+}
+
+@@test
+def an_expired_certificate_is_refused(): unit {
+    client_refuses(&talk(server_with("expired.p12"), &client_of("localhost"), &ping()), tls_error_certificate_expired());
+}
+
+@@test
+def a_certificate_for_clients_is_not_a_server_s(): unit {
+    let done: outcome = talk(server_with("client_only.p12"), &client_of("localhost"), &ping());
+    assert(done.client == tls_error_untrusted_certificate());
+}
+
+@@test
+def a_client_that_does_not_verify_accepts_any_server(): unit {
+    let config: mutable tls_client_config = tls_client_config_without_server_name();
+    assert(tls_client_config_verifies_peer(&config));
+    tls_client_config_disable_verification_insecure(&mutable config);
+    assert(!tls_client_config_verifies_peer(&config));
+    ends(&talk(server_with("expired.p12"), &config, &ping()), 0, 0);
+}
+
+@@test
+def a_client_that_verifies_needs_a_name(): unit {
+    let config: mutable tls_client_config = client_of("localhost");
+    tls_client_config_clear_server_name(&mutable config);
+    let done: outcome = talk(server_with("server_ec.p12"), &config, &ping());
+    assert(done.client == tls_error_server_identity());
+    tls_client_config_set_server_name(&mutable config, &"localhost");
+    ends(&talk(server_with("server_ec.p12"), &config, &ping()), 0, 0);
+}
+
+def protocol_between(offered: vector string, accepted: vector string): outcome {
+    let client: mutable tls_client_config = client_of("localhost");
+    tls_client_config_set_protocols(&mutable client, &offered);
+    let server: mutable tls_server_config = server_with("server_ec.p12");
+    tls_server_config_set_protocols(&mutable server, &accepted);
+    return talk(server, &client, &ping());
+}
+
+@@test
+def the_server_chooses_the_protocol(): unit {
+    let chosen: outcome = protocol_between(["http/1.1", "h2"], ["h2", "http/1.1"]);
+    ends(&chosen, 0, 0);
+    assert(chosen.protocol == "h2");
+    let only: outcome = protocol_between(["h2", "http/1.1"], ["http/1.1"]);
+    ends(&only, 0, 0);
+    assert(only.protocol == "http/1.1");
+    // Either side may leave the extension out.
+    let silent: outcome = protocol_between(["h2"], []);
+    ends(&silent, 0, 0);
+    assert(silent.protocol == "");
+    let unasked: outcome = protocol_between([], ["h2"]);
+    ends(&unasked, 0, 0);
+    assert(unasked.protocol == "");
+}
+
+@@test
+def no_protocol_in_common_ends_the_handshake(): unit {
+    // no_application_protocol is alert 120.
+    ends(&protocol_between(["h2"], ["http/1.1"]), tls_error_alert_received(120), tls_error_no_application_protocol());
+}
+
+@@test
+def a_server_that_verifies_clients_refuses_one_without_a_certificate(): unit {
+    let config: mutable tls_server_config = server_with("server_ec.p12");
+    assert(!tls_server_config_verifies_client(&config));
+    tls_server_config_set_verify_client(&mutable config, true);
+    tls_server_config_add_client_trust_root(&mutable config, tls_certificate_der(fixture("root.der")));
+    assert(tls_server_config_verifies_client(&config));
+    let done: outcome = talk(config, &client_of("localhost"), &ping());
+    assert(done.server == tls_error_untrusted_certificate());
+    assert(done.client != 0);
+}
+
+@@test
+def an_identity_that_cannot_be_read_is_an_error_of_the_server(): unit {
+    let config: tls_client_config = client_of("localhost");
+    let wrong: tls_server_config = tls_server_config_new(tls_server_identity_pkcs12(fixture("server_ec.p12"), &"sultanc-tesT"));
+    let first: outcome = talk(wrong, &config, &ping());
+    // The MAC of the file fails, and decrypt_error is alert 51.
+    ends(&first, tls_error_alert_received(51), tls_error_bad_signature());
+    let damaged: mutable vector u8 = fixture("server_ec.p12");
+    damaged[200] := damaged[200] ^ 1;
+    let second: outcome = talk(tls_server_config_new(tls_server_identity_pkcs12(damaged, &"sultanc-test")), &config, &ping());
+    assert(second.server == tls_error_bad_signature());
+    let nothing: outcome = talk(tls_server_config_new(tls_server_identity_pkcs12([], &"")), &config, &ping());
+    assert(nothing.server == tls_error_decode());
+}
+
+// A server that answers with something else than TLS.
+def answer_in_plain_text(listener: tcp_listener): int {
+    match tcp_accept(&listener) with
+    | result.err(_) -> { return -1; }
+    | result.ok(plain) -> {
+        let text: vector u8 = bytes_from_text("HTTP/1.1 400 Bad Request\r\n\r\n");
+        match tcp_write(&plain, &text, 0, length(text)) with | result.err(_) -> { return -1; } | result.ok(_) -> { };
+        match tcp_stream_close(plain) with | result.err(_) -> { return -1; } | result.ok(_) -> { return 0; };
+    };
+}
+
+@@test
+def an_answer_that_is_not_tls_is_refused(): unit {
+    match parse_socket_addr(&"127.0.0.1:0") with
+    | result.err(_) -> { assert(false); }
+    | result.ok(any_port) -> {
+        match tcp_bind(&any_port, 1) with
+        | result.err(_) -> { assert(false); }
+        | result.ok(listener) -> {
+            match tcp_listener_local_addr(&listener) with
+            | result.err(_) -> { assert(false); }
+            | result.ok(address) -> {
+                match spawn_value(fn(): int -> answer_in_plain_text(listener)) with
+                | result.err(_) -> { assert(false); }
+                | result.ok(started) -> {
+                    let running: mutable value_join_handle<int> = started;
+                    match tcp_connect(&address) with
+                    | result.err(_) -> { assert(false); }
+                    | result.ok(plain) -> {
+                        match tls_client_connect(plain, &client_of("localhost")) with
+                        | result.ok(_) -> { assert(false); }
+                        | result.err(error) -> { assert(error < 0); };
+                    };
+                    match join_value(&mutable running) with | option.some(_) -> { } | option.none -> { assert(false); };
+                };
+            };
+        };
+    };
+}
+
+@@test
+def ranges_outside_the_buffer_are_refused(): unit {
+    match parse_socket_addr(&"127.0.0.1:0") with
+    | result.err(_) -> { assert(false); }
+    | result.ok(any_port) -> {
+        match tcp_bind(&any_port, 1) with
+        | result.err(_) -> { assert(false); }
+        | result.ok(listener) -> {
+            match tcp_listener_local_addr(&listener) with
+            | result.err(_) -> { assert(false); }
+            | result.ok(address) -> {
+                match tcp_connect(&address) with
+                | result.err(_) -> { assert(false); }
+                | result.ok(plain) -> {
+                    // The range is looked at before the handshake, which has no peer here.
+                    match tls_wrap_client(plain, &client_of("localhost")) with
+                    | result.err(_) -> { assert(false); }
+                    | result.ok(secure) -> {
+                        assert(tls_stream_raw_descriptor(&secure) >= 0);
+                        let buffer: mutable vector u8 = zeros(4);
+                        match tls_read(&secure, &mutable buffer, 0, 5) with | result.err(error) -> { assert(error == -22); } | result.ok(_) -> { assert(false); };
+                        match tls_read(&secure, &mutable buffer, -1, 2) with | result.err(error) -> { assert(error == -22); } | result.ok(_) -> { assert(false); };
+                        match tls_write(&secure, &buffer, 4, 1) with | result.err(error) -> { assert(error == -22); } | result.ok(_) -> { assert(false); };
+                        match tls_write(&secure, &buffer, 0, -1) with | result.err(error) -> { assert(error == -22); } | result.ok(_) -> { assert(false); };
+                        match tls_close(secure) with | result.ok(_) -> { } | result.err(_) -> { assert(false); };
+                    };
+                };
+            };
+        };
+    };
+}

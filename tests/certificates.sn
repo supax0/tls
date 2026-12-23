@@ -1,0 +1,211 @@
+// Certificates, their names and their chains. The certificates were made by
+// OpenSSL 3.0.13 and the outcomes follow RFC 5280 section 6; the table of
+// host names is that of Go go1.23.4, src/crypto/x509/x509_test.go,
+// matchHostnamesTests, but for the five names marked below.
+import std.debug.assert;
+import std.debug.location;
+import std.env.environment;
+from std.fs.path import join;
+import std.fs.read_file;
+import std.process.panic;
+import std.text.from_bytes;
+import tls.trust;
+import tls.verify;
+import tls.x509;
+
+// The bytes of a file in tests/fixtures.
+def fixture(name: string): vector u8 {
+    let base: mutable string = ".";
+    match get_environment_variable(&"SUPAX_MANIFEST_DIR") with | result.ok(option.some(folder)) -> { base := folder; } | _ -> { };
+    match read_bytes(&join(&join(&base, &"tests/fixtures"), &name)) with
+    | result.ok(bytes) -> { return bytes; }
+    | result.err(_) -> { panic("a fixture is missing"); };
+}
+
+def certificate(name: string): x509_certificate {
+    match x509_parse_certificate(&fixture(name)) with
+    | option.some(found) -> { return found; }
+    | option.none -> { panic("a valid certificate was refused"); };
+}
+
+@@test
+def the_fields_of_a_certificate(): unit {
+    let leaf: x509_certificate = certificate("server_ec.der");
+    assert(leaf.الإصدار == 3);
+    // 2020-01-01 and 2120-01-01, midnight UTC, in seconds.
+    assert(leaf.ليس_قبل == 1577836800);
+    assert(leaf.ليس_بعد == 4733510400);
+    assert(leaf.له_قيود_أساسية && !leaf.سلطة);
+    assert(leaf.له_استخدام_المفتاح && leaf.استخدام_المفتاح == استخدام_توقيع_رقمي_إكس509());
+    assert(leaf.له_استخدام_ممتد && leaf.استخدام_خادم && !leaf.استخدام_عميل);
+    assert(!leaf.امتداد_حرج_غير_معالج);
+    let names: vector vector u8 = [bytes_from_text("localhost"), bytes_from_text("*.example.com")];
+    assert(leaf.أسماء_النطاق == names);
+    let addresses: vector vector u8 = [[127, 0, 0, 1], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]];
+    assert(leaf.عناوين_آي_بي == addresses);
+    let authority: x509_certificate = certificate("inter.der");
+    assert(authority.سلطة && authority.حد_المسار == 0);
+    assert(authority.الموضوع == certificate("server_chain.der").المصدر);
+    let root: x509_certificate = certificate("root.der");
+    assert(root.سلطة && root.حد_المسار == -1);
+    assert(root.المصدر == root.الموضوع);
+}
+
+@@test
+def the_kinds_of_keys(): unit {
+    match certificate("server_ec.der").المفتاح with | مفتاح_عام_إكس509.مفتاح_إي_سي_إكس509(_) -> { } | _ -> { assert(false); };
+    match certificate("inter.der").المفتاح with | مفتاح_عام_إكس509.مفتاح_إي_سي_إكس509(_) -> { } | _ -> { assert(false); };
+    match certificate("server_rsa.der").المفتاح with | مفتاح_عام_إكس509.مفتاح_آر_إس_إيه_إكس509(_) -> { } | _ -> { assert(false); };
+    match certificate("server_ed25519.der").المفتاح with | مفتاح_عام_إكس509.مفتاح_إد25519_إكس509(point) -> { assert(length(point) == 32); } | _ -> { assert(false); };
+}
+
+@@test
+def signatures_between_certificates(): unit {
+    let root: x509_certificate = certificate("root.der");
+    assert(تحقق_توقيع_شهادة_إكس509(&root, &root));
+    assert(تحقق_توقيع_شهادة_إكس509(&certificate("server_rsa.der"), &root));
+    assert(تحقق_توقيع_شهادة_إكس509(&certificate("server_chain.der"), &certificate("inter.der")));
+    assert(!تحقق_توقيع_شهادة_إكس509(&certificate("server_chain.der"), &root));
+    // The other root has the same kind of key and another name.
+    assert(!تحقق_توقيع_شهادة_إكس509(&certificate("server_ec.der"), &certificate("other_root.der")));
+}
+
+@@test
+def damaged_certificates_are_refused(): unit {
+    let whole: vector u8 = fixture("server_ec.der");
+    let cut: mutable vector u8 = [];
+    for i in 0..length(whole) {
+        match x509_parse_certificate(&cut) with | option.some(_) -> { assert(false); } | option.none -> { };
+        append(cut, whole[i as uint]);
+    };
+    match x509_parse_certificate(&cut) with | option.some(_) -> { } | option.none -> { assert(false); };
+    // One byte too many after the certificate.
+    append(cut, 0);
+    match x509_parse_certificate(&cut) with | option.some(_) -> { assert(false); } | option.none -> { };
+}
+
+@@track_caller
+def matches(pattern: string, host: string, expected: bool, _place: source_location): unit {
+    let leaf: mutable x509_certificate = certificate("server_ec.der");
+    leaf.أسماء_النطاق := [bytes_from_text(pattern)];
+    leaf.عناوين_آي_بي := [];
+    assert(tls_certificate_matches_host(&leaf, &bytes_from_text(host)) == expected);
+}
+
+@@test
+def host_names_against_patterns(): unit {
+    matches("a.b.c", "a.b.c", true);
+    matches("a.b.c", "b.b.c", false);
+    matches("", "b.b.c", false);
+    matches("a.b.c", "", false);
+    matches("example.com", "example.com", true);
+    matches("example.com", "www.example.com", false);
+    matches("*.example.com", "example.com", false);
+    matches("*.example.com", "www.example.com", true);
+    matches("*.example.com", "www.example.com.", true);
+    matches("*.example.com", "xyz.www.example.com", false);
+    matches("*.example.com", "https://www.example.com", false);
+    matches("*.example..com", "www.example..com", false);
+    matches("*.*.example.com", "xyz.www.example.com", false);
+    matches("*.www.*.com", "xyz.www.example.com", false);
+    matches("*bar.example.com", "foobar.example.com", false);
+    matches("f*.example.com", "foobar.example.com", false);
+    matches("www.example.com", "*.example.com", false);
+    matches("", ".", false);
+    matches(".", "", false);
+    matches(".", ".", false);
+    matches("example.com", "example.com.", true);
+    matches("example.com.", "example.com.", true);
+    matches("*.com.", "example.com.", false);
+    matches("*.com.", "example.com", false);
+    matches("*.foo:bar", "xxx.foo:bar", false);
+    matches("*.2.3.4", "1.2.3.4", false);
+    matches("*.2.3.4", "[1.2.3.4]", false);
+    matches("*:4860:4860::8888", "2001:4860:4860::8888", false);
+    matches("*:4860:4860::8888", "[2001:4860:4860::8888]", false);
+    matches("2001:4860:4860::8888", "2001:4860:4860::8888", false);
+    matches("2001:4860:4860::8888", "[2001:4860:4860::8888]", false);
+    matches("[2001:4860:4860::8888]", "2001:4860:4860::8888", false);
+    matches("[2001:4860:4860::8888]", "[2001:4860:4860::8888]", false);
+    // Names this package treats in its own way. "*.com" would cover a whole
+    // top level domain, which OpenSSL refuses too (openssl-3.0.13,
+    // crypto/x509/v3_utl.c, valid_star: at least two dots after the star).
+    matches("*.com", "example.com", false);
+    matches("*.com", "example.com.", false);
+    // An empty label or a colon does not occur in a host name (RFC 1123
+    // section 2.1).
+    matches("www.example..com", "www.example..com", false);
+    matches("foo:bar", "foo:bar", false);
+    // A name with a final dot is the same absolute name (RFC 1034 section 3.1).
+    matches("example.com.", "example.com", true);
+}
+
+@@test
+def addresses_match_only_addresses(): unit {
+    let leaf: x509_certificate = certificate("server_ec.der");
+    let good: vector string = ["127.0.0.1", "::1", "0:0:0:0:0:0:0:1", "LOCALHOST", "a.example.com"];
+    for host in &good { assert(tls_certificate_matches_host(&leaf, &bytes_from_text(copy_text(host)))); };
+    let bad: vector string = ["127.0.0.2", "::2", "example.com", "a.b.example.com", "", "localhost.localdomain"];
+    for host in &bad { assert(!tls_certificate_matches_host(&leaf, &bytes_from_text(copy_text(host)))); };
+}
+
+@@track_caller
+def chain(names: vector string, root: string, host: string, now: int, expected: string, _place: source_location): unit {
+    let chained: mutable vector x509_certificate = [];
+    for name in &names { append(chained, certificate(copy_text(name))); };
+    let roots: vector x509_certificate = [certificate(root)];
+    let found: mutable string = "damaged";
+    match tls_verify_certificate_chain(&chained, &roots, &bytes_from_text(host), now, غرض_تحقق_تي_إل_إس.غرض_خادم()) with
+    | نتيجة_تحقق_شهادة_تي_إل_إس.سلسلة_موثوقة -> { found := "trusted"; }
+    | نتيجة_تحقق_شهادة_تي_إل_إس.لا_مسار_موثوق -> { found := "no path"; }
+    | نتيجة_تحقق_شهادة_تي_إل_إس.شهادة_منتهية -> { found := "expired"; }
+    | نتيجة_تحقق_شهادة_تي_إل_إس.اسم_غير_مطابق -> { found := "name"; }
+    | _ -> { };
+    assert(found == expected);
+}
+
+@@test
+def chains_of_certificates(): unit {
+    // 2024-01-01.
+    let now: int = 1704067200;
+    chain(["server_ec.der"], "root.der", "localhost", now, "trusted");
+    chain(["server_chain.der", "inter.der"], "root.der", "localhost", now, "trusted");
+    // The authority is itself a trust anchor.
+    chain(["server_chain.der"], "inter.der", "localhost", now, "trusted");
+    chain(["server_chain.der"], "root.der", "localhost", now, "no path");
+    chain(["server_ec.der"], "other_root.der", "localhost", now, "no path");
+    // A certificate that is not of an authority cannot issue another.
+    chain(["server_ec.der", "server_rsa.der"], "server_rsa.der", "localhost", now, "no path");
+    chain(["server_ec.der"], "root.der", "example.net", now, "name");
+    chain(["client_only.der"], "root.der", "localhost", now, "no path");
+    chain([], "root.der", "localhost", now, "damaged");
+}
+
+@@test
+def the_dates_of_a_certificate_are_inclusive(): unit {
+    // RFC 5280 section 4.1.2.5: from notBefore through notAfter, inclusive.
+    chain(["server_ec.der"], "root.der", "localhost", 1577836799, "expired");
+    chain(["server_ec.der"], "root.der", "localhost", 1577836800, "trusted");
+    chain(["expired.der"], "root.der", "localhost", 1609459200, "trusted");
+    chain(["expired.der"], "root.der", "localhost", 1609459201, "expired");
+}
+
+@@test
+def certificates_in_a_pem_bundle(): unit {
+    let found: vector x509_certificate = tls_certificates_from_pem(&fixture("roots.pem"));
+    assert(length(found) == 2);
+    assert(found[0].الخام == fixture("root.der"));
+    assert(found[1].الخام == fixture("other_root.der"));
+    let texts: vector string = ["", "no certificate", "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"];
+    for text in &texts { assert(length(tls_certificates_from_pem(&bytes_from_text(copy_text(text)))) == 0); };
+}
+
+@@test
+def the_trusted_certificates_of_the_system(): unit {
+    // A system may have none; each one found is an authority.
+    match tls_system_roots() with
+    | result.err(error) -> { assert(error < 0); }
+    | result.ok(roots) -> {
+        for root in &roots { assert(length((*root).الخام) > 0 && length((*root).الموضوع) > 0); };
+    };
+}
