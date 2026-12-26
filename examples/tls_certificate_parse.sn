@@ -1,5 +1,5 @@
 // TLS certificate validation: tls_certificate_parse; rejects malformed DER input.
-import std.io.println;
+import std.io.stdio.println;
 import tls.x509;
 
 def main(): int {

@@ -1,9 +1,8 @@
-// tls.trust_store (المكتبة.نظام_التشغيل.مخزن_الثقة): where each platform
+// tls.trust_store: where each platform
 // keeps the TLS trust anchors tls verifies peers against (tls.trust):
 // the usual distribution PEM bundle files and certificate directories, the
 // Windows CryptoAPI ROOT store, and the separator of an SSL_CERT_DIR list.
-// These are platform facts, so they are in std.os; tls has
-// no `@@cfg`.
+// No other module of tls has a `@@cfg`.
 
 @@تكوين(نظام_تشغيل_الهدف = «linux»)
 عام عرف مسارات_حزم_جذور_الثقة_نظام(): متجه نص {
@@ -64,11 +63,65 @@
     أرجع المسارات;
 }
 
-// Windows: the DER certificates of the CryptoAPI ROOT system store
-// (os/platform/windows/win32/certificates.sn); none elsewhere. They are
-// bytes here: parsing X.509 is tls's.
+// The CryptoAPI ROOT system store (crypt32): the trust anchors Windows
+// itself uses. CERT_CONTEXT (wincrypt.h) on the 64-bit Windows ABIs is
+// dwCertEncodingType (DWORD) at 0, pbCertEncoded (BYTE *) at 8,
+// cbCertEncoded (DWORD) at 16, pCertInfo at 24 and hCertStore at 32: 40
+// bytes with natural alignment, which this record reproduces.
+// CertEnumCertificatesInStore frees the previous context it is given and
+// returns NULL after the last one. The DER bytes are read in place through
+// the context's pointer.
 @@تكوين(نظام_تشغيل_الهدف = «windows»)
-استورد المكتبة.نظام_التشغيل.منصات.ويندوز.وين32.شهادات;
+بنية سياق_شهادة_ويندوز_أصلي {
+    نوع_الترميز: ط32،
+    البيانات: *ط8،
+    الطول: ط32،
+    المعلومات: *ط8،
+    المخزن: ط64
+}
+
+@@تكوين(نظام_تشغيل_الهدف = «windows»)
+خارجي «crypt32.dll» عرف CertOpenSystemStoreW(المزود: ط64، الاسم: *ط16): ط64;
+@@تكوين(نظام_تشغيل_الهدف = «windows»)
+خارجي «crypt32.dll» عرف CertEnumCertificatesInStore(
+    المخزن: ط64، السابق: *سياق_شهادة_ويندوز_أصلي
+): *سياق_شهادة_ويندوز_أصلي;
+@@تكوين(نظام_تشغيل_الهدف = «windows»)
+خارجي «crypt32.dll» عرف CertCloseStore(المخزن: ط64، الأعلام: ط32): ص32;
+
+@@تكوين(نظام_تشغيل_الهدف = «windows»)
+عرف شهادات_مخزن_الجذور_ويندوز(): متجه متجه ط8 {
+    ليكن الكتل: متغير متجه متجه ط8 = [];
+    ليكن الاسم: متجه ط16 = [82، 79، 79، 84، 0]; // L"ROOT"
+    ليكن المخزن: ط64 = CertOpenSystemStoreW(0، &الاسم[0]);
+    إذا (المخزن == 0) { أرجع الكتل; };
+    ليكن السياق: متغير *سياق_شهادة_ويندوز_أصلي = CertEnumCertificatesInStore(المخزن، الفارغ);
+    طالما (السياق != الفارغ) {
+        ليكن البيانات: متغير *ط8;
+        ليكن الطول: متغير ط32;
+        خطر {
+            البيانات := (*السياق).البيانات;
+            الطول := (*السياق).الطول;
+        }
+        إذا (البيانات != الفارغ && الطول > 0 && الطول < 1048576) {
+            ليكن البايتات: متغير متجه ط8 = [];
+            ليكن ف: متغير ط32 = 0;
+            طالما (ف < الطول) {
+                ليكن البايت: متغير ط8;
+                خطر { البايت := البيانات[ف مثل طبيعي]; }
+                ألحق(البايتات، البايت);
+                ف := ف + 1;
+            }
+            ألحق(الكتل، البايتات);
+        };
+        السياق := CertEnumCertificatesInStore(المخزن، السياق);
+    }
+    ليكن _الإغلاق: ص32 = CertCloseStore(المخزن، 0);
+    أرجع الكتل;
+}
+
+// Windows: the DER certificates of the CryptoAPI ROOT system store
+// (above); none elsewhere. They are bytes here: tls.x509 parses them.
 @@تكوين(نظام_تشغيل_الهدف = «windows»)
 عام عرف شهادات_جذور_الثقة_نظام(): متجه متجه ط8 { أرجع شهادات_مخزن_الجذور_ويندوز(); }
 @@تكوين(ليس(نظام_تشغيل_الهدف = «windows»))

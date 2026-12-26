@@ -1,5 +1,5 @@
 // TLS client configuration, offline (cipher_selection); does not open a TLS socket.
-import std.io.println;
+import std.io.stdio.println;
 import tls.config;
 
 def main(): int {

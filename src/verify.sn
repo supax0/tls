@@ -12,7 +12,7 @@
 // and DNS/IP name constraints are enforced. There is no fallback: any
 // failure rejects the peer.
 
-استورد المكتبة.حروف.أسكي;
+استورد المكتبة.أعداد.أسكي;
 استورد تشفير.كلمات;
 استورد تي_إل_إس.إكس509;
 
